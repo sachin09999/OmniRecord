@@ -6,16 +6,53 @@ webrtc:
   listen: ":8555"
 
 streams:
-  nvr_1: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/101"
-  nvr_2: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/201"
-  nvr_3: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/301"
-  nvr_4: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/401"
-  nvr_5: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/501"
-  nvr_6: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/601"
-  nvr_7: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/701"
-  nvr_8: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/801"
-  nvr_9: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/901"
-  nvr_10: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/1001"
-  nvr_11: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/1101"
-  nvr_12: "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/1201"
+  nvr_1:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/101"
+    - "ffmpeg:nvr_1#video=mjpeg"
+  nvr_2:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/201"
+    - "ffmpeg:nvr_2#video=mjpeg"
+  nvr_3:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/301"
+    - "ffmpeg:nvr_3#video=mjpeg"
+  nvr_4:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/401"
+    - "ffmpeg:nvr_4#video=mjpeg"
+  nvr_5:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/501"
+    - "ffmpeg:nvr_5#video=mjpeg"
+  nvr_6:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/601"
+    - "ffmpeg:nvr_6#video=mjpeg"
+  nvr_7:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/701"
+    - "ffmpeg:nvr_7#video=mjpeg"
+  nvr_8:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/801"
+    - "ffmpeg:nvr_8#video=mjpeg"
+  nvr_9:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/901"
+    - "ffmpeg:nvr_9#video=mjpeg"
+  nvr_10:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/1001"
+    - "ffmpeg:nvr_10#video=mjpeg"
+  nvr_11:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/1101"
+    - "ffmpeg:nvr_11#video=mjpeg"
+  nvr_12:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/1201"
+    - "ffmpeg:nvr_12#video=mjpeg"
+  nvr_13:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/1301"
+    - "ffmpeg:nvr_13#video=mjpeg"
+  nvr_14:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/1401"
+    - "ffmpeg:nvr_14#video=mjpeg"
+  nvr_15:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/1501"
+    - "ffmpeg:nvr_15#video=mjpeg"
+  nvr_16:
+    - "rtsp://admin:16%40SnV%3FcR1@10.10.11.2:554/Streaming/Channels/1601"
+    - "ffmpeg:nvr_16#video=mjpeg"
+
 

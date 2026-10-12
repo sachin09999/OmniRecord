@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import type { Camera } from '../types/camera';
 import {
   MapPin,
@@ -8,6 +8,62 @@ import {
   RotateCw,
   FileText
 } from 'lucide-react';
+
+const CameraGridThumbnail: React.FC<{
+  camera: Camera;
+}> = ({ camera }) => {
+  const chanId = camera.nvrChannelId || (camera.name ? camera.name.replace(/\D/g, '') : '1');
+  const paddedId = chanId.length < 3 ? `${chanId}01` : chanId;
+
+  const candidateUrls = useMemo(() => {
+    if (camera.type === 'nvr' || camera._id?.startsWith('nvr-')) {
+      return [
+        `/api/frame.jpeg?src=nvr_${chanId}&cache=10s`,
+        `/api/nvr/ISAPI/ContentMgmt/StreamingProxy/channels/${paddedId}/picture`,
+        `/api/nvr/ISAPI/Streaming/channels/${paddedId}/picture`,
+        `/api/frame.jpeg?src=nvr_${chanId}`,
+        camera.thumbnailUrl,
+        camera.panoramaUrl,
+      ].filter(Boolean) as string[];
+    }
+    return [camera.thumbnailUrl, camera.panoramaUrl].filter(Boolean) as string[];
+  }, [camera, chanId, paddedId]);
+
+  const [currentIndex, setCurrentIndex] = useState(0);
+  const [hasError, setHasError] = useState(false);
+  const [isLoaded, setIsLoaded] = useState(false);
+
+  useEffect(() => {
+    setCurrentIndex(0);
+    setHasError(false);
+    setIsLoaded(false);
+  }, [camera._id]);
+
+  const currentSrc = candidateUrls[currentIndex];
+
+  const handleError = () => {
+    if (currentIndex + 1 < candidateUrls.length) {
+      setCurrentIndex((prev) => prev + 1);
+      setIsLoaded(false);
+    } else {
+      setHasError(true);
+    }
+  };
+
+  if (hasError || !currentSrc) return null;
+
+  return (
+    <img
+      src={currentSrc}
+      alt={camera.name}
+      className={`w-full h-full object-cover group-hover:scale-105 transition-all duration-300 relative z-10 ${
+        isLoaded ? 'opacity-100' : 'opacity-0'
+      }`}
+      onLoad={() => setIsLoaded(true)}
+      onError={handleError}
+    />
+  );
+};
 
 interface RecordingGridProps {
   cameras: Camera[];
@@ -167,16 +223,7 @@ export const RecordingGrid: React.FC<RecordingGridProps> = ({
                   </div>
                 </div>
 
-                {cam.thumbnailUrl || cam.panoramaUrl ? (
-                  <img
-                    src={cam.thumbnailUrl || cam.panoramaUrl}
-                    alt={cam.name}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 relative z-10"
-                    onError={(e) => {
-                      e.currentTarget.style.display = 'none';
-                    }}
-                  />
-                ) : null}
+                <CameraGridThumbnail camera={cam} />
 
                 {/* Subtle dark gradient overlay */}
                 <div className="absolute inset-0 bg-gradient-to-t from-gray-950/80 via-transparent to-transparent pointer-events-none z-20"></div>

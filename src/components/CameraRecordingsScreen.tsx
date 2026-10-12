@@ -60,19 +60,35 @@ const RecordingThumbnail: React.FC<RecordingThumbnailProps> = ({
   dateStr,
   isList = false,
 }) => {
-  const [currentSrc, setCurrentSrc] = useState<string>(thumbUrl || fallbackUrl || '');
+  const chanId = channelId || (cameraName ? cameraName.replace(/\D/g, '') : '1');
+  const paddedId = chanId.length < 3 ? `${chanId}01` : chanId;
+
+  const candidateUrls = useMemo(() => {
+    return [
+      thumbUrl,
+      `/api/frame.jpeg?src=nvr_${chanId}&cache=10s`,
+      `/api/nvr/ISAPI/ContentMgmt/StreamingProxy/channels/${paddedId}/picture`,
+      `/api/nvr/ISAPI/Streaming/channels/${paddedId}/picture`,
+      `/api/frame.jpeg?src=nvr_${chanId}`,
+      fallbackUrl,
+    ].filter(Boolean) as string[];
+  }, [thumbUrl, fallbackUrl, chanId, paddedId]);
+
+  const [currentIndex, setCurrentIndex] = useState<number>(0);
   const [hasError, setHasError] = useState<boolean>(false);
   const [isLoaded, setIsLoaded] = useState<boolean>(false);
 
   useEffect(() => {
-    setCurrentSrc(thumbUrl || fallbackUrl || '');
+    setCurrentIndex(0);
     setHasError(false);
     setIsLoaded(false);
-  }, [thumbUrl, fallbackUrl]);
+  }, [thumbUrl, fallbackUrl, chanId]);
+
+  const currentSrc = candidateUrls[currentIndex];
 
   const handleError = () => {
-    if (fallbackUrl && currentSrc !== fallbackUrl) {
-      setCurrentSrc(fallbackUrl);
+    if (currentIndex + 1 < candidateUrls.length) {
+      setCurrentIndex((prev) => prev + 1);
       setIsLoaded(false);
     } else {
       setHasError(true);
