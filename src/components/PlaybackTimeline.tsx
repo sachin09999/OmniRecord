@@ -360,7 +360,8 @@ export const PlaybackTimeline: React.FC<PlaybackTimelineProps> = ({
     const dayStartMs = hasValidDate
       ? new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 0, 0, 0, 0).getTime()
       : null;
-    const dayEndMs = dayStartMs !== null ? dayStartMs + 86400 * 1000 : null;
+    const nowMs = Date.now();
+    const dayEndMs = dayStartMs !== null ? Math.min(dayStartMs + 86400 * 1000, nowMs) : null;
 
     return recordings
       .map((rec, idx) => {

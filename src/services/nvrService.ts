@@ -136,17 +136,25 @@ export const fetchNvrRecordings = async (
 
       if (rawChunks.length > 0) {
         const cleanChan = trackID.replace(/\D/g, '') || '1';
+        const nowMs = Date.now();
         const deduped = new Map<string, RecordingItem>();
         for (const chunk of rawChunks) {
-          const id = `nvr-${candTrackID}-${chunk.start.toISOString()}`;
+          const chunkStartMs = chunk.start.getTime();
+          if (chunkStartMs > nowMs) continue;
+          const chunkEndMs = Math.min(chunk.end.getTime(), nowMs);
+          if (chunkEndMs <= chunkStartMs) continue;
+
+          const clampedStartIso = new Date(chunkStartMs).toISOString();
+          const clampedEndIso = new Date(chunkEndMs).toISOString();
+          const id = `nvr-${candTrackID}-${clampedStartIso}`;
           if (!deduped.has(id)) {
             deduped.set(id, {
               _id: id,
               cameraPath: `nvr_${candTrackID}`,
-              startTime: chunk.start.toISOString(),
-              endTime: chunk.end.toISOString(),
+              startTime: clampedStartIso,
+              endTime: clampedEndIso,
               videoPath: chunk.playbackURI || '',
-              duration: Math.max(1, Math.round((chunk.end.getTime() - chunk.start.getTime()) / 1000)),
+              duration: Math.max(1, Math.round((chunkEndMs - chunkStartMs) / 1000)),
               thumbnailUrl: `/api/frame.jpeg?src=nvr_${cleanChan}`
             });
           }

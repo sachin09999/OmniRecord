@@ -318,7 +318,9 @@ export const CameraRecordingsScreen: React.FC<CameraRecordingsScreenProps> = ({
       0, 0, 0, 0
     );
     const dayStartMs = dayStart.getTime();
-    const dayEndMs = dayStartMs + 86400 * 1000;
+    const nowMs = Date.now();
+    const dayEndMs = Math.min(dayStartMs + 86400 * 1000, nowMs);
+    if (dayEndMs <= dayStartMs) return [];
 
     // Sort raw recordings chronologically first
     const sorted = [...recordings].sort((a, b) => {
