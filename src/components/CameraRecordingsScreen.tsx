@@ -308,36 +308,58 @@ export const CameraRecordingsScreen: React.FC<CameraRecordingsScreenProps> = ({
   const hourGroups = useMemo(() => {
     const map = new Map<number, RecordingItem[]>();
     const normalizedSelectedDate = selectedDate.replace(/-/g, '/');
+    const dateParts = normalizedSelectedDate.split('/');
+    if (dateParts.length !== 3) return [];
 
-    // Filter out clips that belong to a different date (e.g. previous/next day neighbor clips)
-    const dateFilteredRecordings = recordings.filter((rec) => {
-      if (!rec.startTime) return false;
-      try {
-        const d = new Date(rec.startTime);
-        if (isNaN(d.getTime())) return false;
-        const y = d.getFullYear();
-        const m = String(d.getMonth() + 1).padStart(2, '0');
-        const dd = String(d.getDate()).padStart(2, '0');
-        return `${y}/${m}/${dd}` === normalizedSelectedDate;
-      } catch {
-        return false;
-      }
-    });
+    const dayStart = new Date(
+      parseInt(dateParts[0], 10),
+      parseInt(dateParts[1], 10) - 1,
+      parseInt(dateParts[2], 10),
+      0, 0, 0, 0
+    );
+    const dayStartMs = dayStart.getTime();
+    const dayEndMs = dayStartMs + 86400 * 1000;
 
     // Sort raw recordings chronologically first
-    const sorted = [...dateFilteredRecordings].sort((a, b) => {
+    const sorted = [...recordings].sort((a, b) => {
       const timeA = a.startTime ? new Date(a.startTime).getTime() : 0;
       const timeB = b.startTime ? new Date(b.startTime).getTime() : 0;
       return timeA - timeB;
     });
 
+    // Slice multi-hour segments into their respective 1-hour buckets on selectedDate
     sorted.forEach((rec) => {
       if (!rec.startTime) return;
       try {
-        const d = new Date(rec.startTime);
-        const hr = d.getHours();
-        if (!map.has(hr)) map.set(hr, []);
-        map.get(hr)!.push(rec);
+        const recStartMs = new Date(rec.startTime).getTime();
+        if (isNaN(recStartMs)) return;
+        const recEndMs = rec.endTime
+          ? new Date(rec.endTime).getTime()
+          : recStartMs + (rec.duration || 60) * 1000;
+        if (isNaN(recEndMs) || recEndMs <= dayStartMs || recStartMs >= dayEndMs) return;
+
+        const clampedStartMs = Math.max(recStartMs, dayStartMs);
+        const clampedEndMs = Math.min(recEndMs, dayEndMs);
+
+        const firstHour = Math.floor((clampedStartMs - dayStartMs) / 3600000);
+        const lastHour = Math.min(23, Math.floor((clampedEndMs - dayStartMs - 1) / 3600000));
+
+        for (let hr = firstHour; hr <= lastHour; hr++) {
+          const hrStartMs = dayStartMs + hr * 3600000;
+          const hrEndMs = hrStartMs + 3600000;
+          const sliceStartMs = Math.max(clampedStartMs, hrStartMs);
+          const sliceEndMs = Math.min(clampedEndMs, hrEndMs);
+          const sliceDurationSec = Math.max(1, Math.round((sliceEndMs - sliceStartMs) / 1000));
+
+          if (!map.has(hr)) map.set(hr, []);
+          map.get(hr)!.push({
+            ...rec,
+            _id: `${rec._id}-h${hr}`,
+            startTime: new Date(sliceStartMs).toISOString(),
+            endTime: new Date(sliceEndMs).toISOString(),
+            duration: sliceDurationSec,
+          });
+        }
       } catch (e) {
         console.warn('Failed to parse recording start time', e);
       }
@@ -345,7 +367,10 @@ export const CameraRecordingsScreen: React.FC<CameraRecordingsScreenProps> = ({
 
     const groups: HourGroup[] = [];
     map.forEach((clips, hr) => {
-      const totalDurationSec = clips.reduce((acc, c) => acc + (c.duration || 60), 0);
+      const totalDurationSec = Math.min(
+        3600,
+        clips.reduce((acc, c) => acc + (c.duration || 60), 0)
+      );
       const formattedHr = String(hr).padStart(2, '0');
       const nextHr = String((hr + 1) % 24).padStart(2, '0');
       groups.push({
@@ -359,7 +384,7 @@ export const CameraRecordingsScreen: React.FC<CameraRecordingsScreenProps> = ({
     // Ascending by default: 00:00 on top!
     groups.sort((a, b) => (sortOrder === 'asc' ? a.hourNum - b.hourNum : b.hourNum - a.hourNum));
     return groups;
-  }, [recordings, sortOrder]);
+  }, [recordings, sortOrder, selectedDate]);
 
   const getVideoDownloadUrl = (rec?: RecordingItem): string => {
     if (!rec) return '';
