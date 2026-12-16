@@ -1,6 +1,6 @@
 import type { ApiResponse, PlantData, Camera, RecordingItem, Neighbors, RecordingsApiResponse } from '../types/camera';
 import { createProceduralPanorama, createProceduralFloorplan } from '../utils/panoramaGenerator';
-import { getAppConfig } from './configService';
+import { getAppConfig, saveAppConfig, isTokenExpiringSoon } from './configService';
 
 const DEFAULT_PLANT_ID = '6a38fb720ab1620742c32c96';
 const DEFAULT_API_BASE = 'http://10.10.12.50:3000';
@@ -204,7 +204,18 @@ export function resolveApiUrl(baseUrl: string, path: string): string {
 }
 
 export const DEFAULT_JWT_TOKEN = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJfaWQiOiI2NGM4YjNhNTRlZDg0ZTM3NzM1ZDU0ZDYiLCJ1c2VybmFtZSI6ImFkbWluIiwiZW1haWwiOiJhZG1pbkBhc3BlZWQtZm9vLmNvbSIsInJvbGVzIjp7ImFkbWluIjp7Il9pZCI6IjY0YzhiM2E1MDE2ZGUyM2ZiMTI3YjM4YyIsImdyb3VwcyI6WyJyb290Il19LCJhY2NvdW50IjoiNjRjOGIzYTUwMTZkZTIzZmIxMjdiMzkyIn0sImdyb3VwcyI6W10sImlhdCI6MTc4OTQ1MTk5MCwiZXhwIjoxNzkwNzQ3OTkwfQ.rOpYqVkeBnbHSui47pLT6j87dQRPXD9wVSRKYOA1cvE';
-let cachedAuthToken: string = DEFAULT_JWT_TOKEN;
+export const TOKEN_REFRESH_EVENT = 'omnirecord:token-refreshed';
+
+let cachedAuthToken: string = getAppConfig().authToken || DEFAULT_JWT_TOKEN;
+let inFlightRefreshPromise: Promise<string | null> | null = null;
+
+function applyFreshToken(token: string): void {
+  cachedAuthToken = token;
+  saveAppConfig({ authToken: token });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent<string>(TOKEN_REFRESH_EVENT, { detail: token }));
+  }
+}
 
 export async function loginToCupola(
   apiBaseUrl: string = DEFAULT_API_BASE,
@@ -222,7 +233,7 @@ export async function loginToCupola(
     if (res.ok) {
       const data = await res.json();
       if (data.success && data.data?.token) {
-        cachedAuthToken = data.data.token;
+        applyFreshToken(data.data.token);
         console.log('[OmniRecord Auth] Successfully authenticated with Cupola 360 backend!');
         return data.data.token;
       }
@@ -233,49 +244,106 @@ export async function loginToCupola(
   return null;
 }
 
+/**
+ * Deduplicated single-flight token refresh. Concurrent callers share one /1/login request.
+ */
+export async function refreshAuthToken(
+  apiBaseUrl: string = getAppConfig().cupolaApiBaseUrl
+): Promise<string | null> {
+  if (inFlightRefreshPromise) {
+    return inFlightRefreshPromise;
+  }
+
+  inFlightRefreshPromise = (async () => {
+    console.log('[OmniRecord Auth] Refreshing Cupola 360 auth token (/1/login)...');
+    return loginToCupola(apiBaseUrl, 'admin', 'qwer1234');
+  })();
+
+  try {
+    return await inFlightRefreshPromise;
+  } finally {
+    inFlightRefreshPromise = null;
+  }
+}
+
+async function resolveValidToken(apiBaseUrl: string, providedToken: string = ''): Promise<string> {
+  if (providedToken && !isTokenExpiringSoon(providedToken, 60)) {
+    return providedToken;
+  }
+  if (cachedAuthToken && !isTokenExpiringSoon(cachedAuthToken, 60)) {
+    return cachedAuthToken;
+  }
+  const freshToken = await refreshAuthToken(apiBaseUrl);
+  return freshToken || providedToken || cachedAuthToken;
+}
+
+async function fetchWithAuth(
+  url: string,
+  options: RequestInit,
+  apiBaseUrl: string,
+  providedToken: string = '',
+  timeoutMs: number = 4000
+): Promise<{ res: Response; token: string }> {
+  let activeToken = await resolveValidToken(apiBaseUrl, providedToken);
+
+  const buildInit = (tok: string, signal?: AbortSignal): RequestInit => {
+    const headers: Record<string, string> = {
+      ...(options.headers as Record<string, string> | undefined),
+    };
+    if (tok) {
+      headers['Authorization'] = `Bearer ${tok}`;
+      headers['x-access-token'] = tok;
+    }
+    return {
+      ...options,
+      headers,
+      credentials: 'same-origin',
+      signal,
+    };
+  };
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  let res: Response;
+  try {
+    res = await fetch(url, buildInit(activeToken, controller.signal));
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  if (res.status === 401) {
+    console.log('[OmniRecord Auth] 401 returned. Auto-refreshing token (/1/login)...');
+    const freshToken = await refreshAuthToken(apiBaseUrl);
+    if (freshToken) {
+      activeToken = freshToken;
+      const retryController = new AbortController();
+      const retryTimeoutId = setTimeout(() => retryController.abort(), timeoutMs);
+      try {
+        res = await fetch(url, buildInit(activeToken, retryController.signal));
+      } finally {
+        clearTimeout(retryTimeoutId);
+      }
+    }
+  }
+
+  return { res, token: activeToken };
+}
+
 export async function fetchPlantData(
   apiBaseUrl: string = DEFAULT_API_BASE,
   plantId: string = DEFAULT_PLANT_ID,
   authToken: string = ''
 ): Promise<PlantData> {
-  let activeToken = authToken || cachedAuthToken;
-  let targetUrl = resolveApiUrl(apiBaseUrl, `/2/account/plant/${plantId}/?videoToken=true`);
-
-  const getHeaders = (tok: string) => {
-    const h: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (tok) {
-      h['Authorization'] = `Bearer ${tok}`;
-      h['x-access-token'] = tok;
-    }
-    return h;
-  };
+  const targetUrl = resolveApiUrl(apiBaseUrl, `/2/account/plant/${plantId}/?videoToken=true`);
 
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 2500);
-
-    let res = await fetch(targetUrl, {
-      method: 'GET',
-      headers: getHeaders(activeToken),
-      credentials: 'same-origin',
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    // If 401 Unauthorized, attempt auto-login
-    if (res.status === 401) {
-      console.log('[OmniRecord Auth] Token expired or 401 returned. Attempting auto-login (/1/login)...');
-      const freshToken = await loginToCupola(apiBaseUrl, 'admin', 'qwer1234');
-      if (freshToken) {
-        activeToken = freshToken;
-        targetUrl = resolveApiUrl(apiBaseUrl, `/2/account/plant/${plantId}/?videoToken=true`);
-        res = await fetch(targetUrl, {
-          method: 'GET',
-          headers: getHeaders(activeToken),
-          credentials: 'same-origin',
-        });
-      }
-    }
+    const { res, token: activeToken } = await fetchWithAuth(
+      targetUrl,
+      { method: 'GET', headers: { 'Content-Type': 'application/json' } },
+      apiBaseUrl,
+      authToken,
+      2500
+    );
 
     if (res.ok) {
       const data: ApiResponse = await res.json();
@@ -291,7 +359,13 @@ export async function fetchPlantData(
           const endTime = `${new Date().toISOString().split('T')[0]}T19:59:59.999Z`;
 
           const recUrl = resolveApiUrl(apiBaseUrl, `/1/account/recordings?plantId=${plantId}&startTime=${encodeURIComponent(startTime)}&endTime=${encodeURIComponent(endTime)}&videoToken=true`);
-          const recRes = await fetch(recUrl, { headers: getHeaders(activeToken), credentials: 'same-origin' });
+          const { res: recRes, token: recToken } = await fetchWithAuth(
+            recUrl,
+            { method: 'GET', headers: { 'Content-Type': 'application/json' } },
+            apiBaseUrl,
+            activeToken,
+            4000
+          );
 
           if (recRes.ok) {
             const recData = await recRes.json();
@@ -304,7 +378,7 @@ export async function fetchPlantData(
                 if (r._id) {
                   const key = r.cameraPath || r.path || r.name;
                   if (key && !cameraThumbMap.has(key)) {
-                    cameraThumbMap.set(key, resolveRecordingThumbnailUrl(apiBaseUrl, r, activeToken));
+                    cameraThumbMap.set(key, resolveRecordingThumbnailUrl(apiBaseUrl, r, recToken));
                   }
                 }
               });
@@ -323,16 +397,13 @@ export async function fetchPlantData(
   // Fallback: Check public catalog endpoint /2/account/plants/
   try {
     const catalogUrl = resolveApiUrl(apiBaseUrl, '/2/account/plants/');
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 2500);
-
-    const res = await fetch(catalogUrl, {
-      method: 'GET',
-      headers: getHeaders(activeToken),
-      credentials: 'same-origin',
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
+    const { res } = await fetchWithAuth(
+      catalogUrl,
+      { method: 'GET', headers: { 'Content-Type': 'application/json' } },
+      apiBaseUrl,
+      authToken,
+      2500
+    );
 
     if (res.ok) {
       const catalogData = await res.json();
@@ -358,22 +429,22 @@ export async function fetchPlantData(
 }
 
 export const HIKVISION_DEFAULT_CAMERAS: Camera[] = [
-  { _id: 'nvr-camera-1', name: 'Server_Room', locationName: '[D1] Server Room', relayUri: 'NVR_1', path: 'NVR_1', type: 'nvr', nvrChannelId: '1', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.15, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Server Room', thumbnailUrl: '/api/frame.jpeg?src=nvr_1', panoramaUrl: '/api/frame.jpeg?src=nvr_1', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-2', name: 'Office_Passage', locationName: '[D2] Office Passage', relayUri: 'NVR_2', path: 'NVR_2', type: 'nvr', nvrChannelId: '2', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.25, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Office Passage', thumbnailUrl: '/api/frame.jpeg?src=nvr_2', panoramaUrl: '/api/frame.jpeg?src=nvr_2', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-3', name: 'corridor', locationName: '[D3] corridor', relayUri: 'NVR_3', path: 'NVR_3', type: 'nvr', nvrChannelId: '3', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.35, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'corridor', thumbnailUrl: '/api/frame.jpeg?src=nvr_3', panoramaUrl: '/api/frame.jpeg?src=nvr_3', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-4', name: 'Floor_3_Hallway', locationName: '[D4] Floor 3 Hallway', relayUri: 'NVR_4', path: 'NVR_4', type: 'nvr', nvrChannelId: '4', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.45, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Floor 3 Hallway', thumbnailUrl: '/api/frame.jpeg?src=nvr_4', panoramaUrl: '/api/frame.jpeg?src=nvr_4', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-5', name: 'Office_Lobby', locationName: '[D5] Office Lobby', relayUri: 'NVR_5', path: 'NVR_5', type: 'nvr', nvrChannelId: '5', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.55, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Office Lobby', thumbnailUrl: '/api/frame.jpeg?src=nvr_5', panoramaUrl: '/api/frame.jpeg?src=nvr_5', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-6', name: 'Reception', locationName: '[D6] Reception', relayUri: 'NVR_6', path: 'NVR_6', type: 'nvr', nvrChannelId: '6', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.65, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Reception', thumbnailUrl: '/api/frame.jpeg?src=nvr_6', panoramaUrl: '/api/frame.jpeg?src=nvr_6', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-7', name: 'Waiting_Area', locationName: '[D7] Waiting Area', relayUri: 'NVR_7', path: 'NVR_7', type: 'nvr', nvrChannelId: '7', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.15, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Waiting Area', thumbnailUrl: '/api/frame.jpeg?src=nvr_7', panoramaUrl: '/api/frame.jpeg?src=nvr_7', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-8', name: 'Common_Area', locationName: '[D8] Common Area', relayUri: 'NVR_8', path: 'NVR_8', type: 'nvr', nvrChannelId: '8', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.25, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Common Area', thumbnailUrl: '/api/frame.jpeg?src=nvr_8', panoramaUrl: '/api/frame.jpeg?src=nvr_8', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-9', name: 'Inner_Corridor', locationName: '[D9] Inner Corridor', relayUri: 'NVR_9', path: 'NVR_9', type: 'nvr', nvrChannelId: '9', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.35, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Inner Corridor', thumbnailUrl: '/api/frame.jpeg?src=nvr_9', panoramaUrl: '/api/frame.jpeg?src=nvr_9', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-10', name: 'Command_Center_1', locationName: '[D10] Command Center 1', relayUri: 'NVR_10', path: 'NVR_10', type: 'nvr', nvrChannelId: '10', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.45, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Command Center 1', thumbnailUrl: '/api/frame.jpeg?src=nvr_10', panoramaUrl: '/api/frame.jpeg?src=nvr_10', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-11', name: 'Command_Center_2', locationName: '[D11] Command Center 2', relayUri: 'NVR_11', path: 'NVR_11', type: 'nvr', nvrChannelId: '11', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.55, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Command Center 2', thumbnailUrl: '/api/frame.jpeg?src=nvr_11', panoramaUrl: '/api/frame.jpeg?src=nvr_11', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-12', name: 'Command_Center_3', locationName: '[D12] Command Center 3', relayUri: 'NVR_12', path: 'NVR_12', type: 'nvr', nvrChannelId: '12', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.65, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Command Center 3', thumbnailUrl: '/api/frame.jpeg?src=nvr_12', panoramaUrl: '/api/frame.jpeg?src=nvr_12', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-13', name: 'PTZ', locationName: '[D13] PTZ', relayUri: 'NVR_13', path: 'NVR_13', type: 'nvr', nvrChannelId: '13', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.15, y: 0.80, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'PTZ', thumbnailUrl: '/api/frame.jpeg?src=nvr_13', panoramaUrl: '/api/frame.jpeg?src=nvr_13', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-14', name: 'IPCamera_14', locationName: '[D14] IPCamera 14', relayUri: 'NVR_14', path: 'NVR_14', type: 'nvr', nvrChannelId: '14', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.25, y: 0.80, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'IPCamera 14', thumbnailUrl: '/api/frame.jpeg?src=nvr_14', panoramaUrl: '/api/frame.jpeg?src=nvr_14', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-15', name: 'IPCamera_15', locationName: '[D15] IPCamera 15', relayUri: 'NVR_15', path: 'NVR_15', type: 'nvr', nvrChannelId: '15', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.35, y: 0.80, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'IPCamera 15', thumbnailUrl: '/api/frame.jpeg?src=nvr_15', panoramaUrl: '/api/frame.jpeg?src=nvr_15', icons: [] } as unknown as Camera,
-  { _id: 'nvr-camera-16', name: 'IPCamera_16', locationName: '[D16] IPCamera 16', relayUri: 'NVR_16', path: 'NVR_16', type: 'nvr', nvrChannelId: '16', isOnline: true, recording: true, ip: '10.10.11.2', port: '80', vfov: 0, chipid: null, x: 0.45, y: 0.80, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'IPCamera 16', thumbnailUrl: '/api/frame.jpeg?src=nvr_16', panoramaUrl: '/api/frame.jpeg?src=nvr_16', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-1', name: 'Server_Room', locationName: '[D1] Server Room', relayUri: 'NVR_1', path: 'NVR_1', type: 'nvr', nvrChannelId: '1', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.15, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Server Room', thumbnailUrl: '/api/frame.jpeg?src=nvr_1', panoramaUrl: '/api/frame.jpeg?src=nvr_1', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-2', name: 'Office_Passage', locationName: '[D2] Office Passage', relayUri: 'NVR_2', path: 'NVR_2', type: 'nvr', nvrChannelId: '2', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.25, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Office Passage', thumbnailUrl: '/api/frame.jpeg?src=nvr_2', panoramaUrl: '/api/frame.jpeg?src=nvr_2', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-3', name: 'corridor', locationName: '[D3] corridor', relayUri: 'NVR_3', path: 'NVR_3', type: 'nvr', nvrChannelId: '3', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.35, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'corridor', thumbnailUrl: '/api/frame.jpeg?src=nvr_3', panoramaUrl: '/api/frame.jpeg?src=nvr_3', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-4', name: 'Floor_3_Hallway', locationName: '[D4] Floor 3 Hallway', relayUri: 'NVR_4', path: 'NVR_4', type: 'nvr', nvrChannelId: '4', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.45, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Floor 3 Hallway', thumbnailUrl: '/api/frame.jpeg?src=nvr_4', panoramaUrl: '/api/frame.jpeg?src=nvr_4', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-5', name: 'Office_Lobby', locationName: '[D5] Office Lobby', relayUri: 'NVR_5', path: 'NVR_5', type: 'nvr', nvrChannelId: '5', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.55, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Office Lobby', thumbnailUrl: '/api/frame.jpeg?src=nvr_5', panoramaUrl: '/api/frame.jpeg?src=nvr_5', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-6', name: 'Reception', locationName: '[D6] Reception', relayUri: 'NVR_6', path: 'NVR_6', type: 'nvr', nvrChannelId: '6', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.65, y: 0.20, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Reception', thumbnailUrl: '/api/frame.jpeg?src=nvr_6', panoramaUrl: '/api/frame.jpeg?src=nvr_6', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-7', name: 'Waiting_Area', locationName: '[D7] Waiting Area', relayUri: 'NVR_7', path: 'NVR_7', type: 'nvr', nvrChannelId: '7', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.15, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Waiting Area', thumbnailUrl: '/api/frame.jpeg?src=nvr_7', panoramaUrl: '/api/frame.jpeg?src=nvr_7', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-8', name: 'Common_Area', locationName: '[D8] Common Area', relayUri: 'NVR_8', path: 'NVR_8', type: 'nvr', nvrChannelId: '8', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.25, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Common Area', thumbnailUrl: '/api/frame.jpeg?src=nvr_8', panoramaUrl: '/api/frame.jpeg?src=nvr_8', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-9', name: 'Inner_Corridor', locationName: '[D9] Inner Corridor', relayUri: 'NVR_9', path: 'NVR_9', type: 'nvr', nvrChannelId: '9', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.35, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Inner Corridor', thumbnailUrl: '/api/frame.jpeg?src=nvr_9', panoramaUrl: '/api/frame.jpeg?src=nvr_9', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-10', name: 'Command_Center_1', locationName: '[D10] Command Center 1', relayUri: 'NVR_10', path: 'NVR_10', type: 'nvr', nvrChannelId: '10', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.45, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Command Center 1', thumbnailUrl: '/api/frame.jpeg?src=nvr_10', panoramaUrl: '/api/frame.jpeg?src=nvr_10', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-11', name: 'Command_Center_2', locationName: '[D11] Command Center 2', relayUri: 'NVR_11', path: 'NVR_11', type: 'nvr', nvrChannelId: '11', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.55, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Command Center 2', thumbnailUrl: '/api/frame.jpeg?src=nvr_11', panoramaUrl: '/api/frame.jpeg?src=nvr_11', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-12', name: 'Command_Center_3', locationName: '[D12] Command Center 3', relayUri: 'NVR_12', path: 'NVR_12', type: 'nvr', nvrChannelId: '12', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.65, y: 0.50, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'Command Center 3', thumbnailUrl: '/api/frame.jpeg?src=nvr_12', panoramaUrl: '/api/frame.jpeg?src=nvr_12', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-13', name: 'PTZ', locationName: '[D13] PTZ', relayUri: 'NVR_13', path: 'NVR_13', type: 'nvr', nvrChannelId: '13', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.15, y: 0.80, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'PTZ', thumbnailUrl: '/api/frame.jpeg?src=nvr_13', panoramaUrl: '/api/frame.jpeg?src=nvr_13', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-14', name: 'IPCamera_14', locationName: '[D14] IPCamera 14', relayUri: 'NVR_14', path: 'NVR_14', type: 'nvr', nvrChannelId: '14', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.25, y: 0.80, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'IPCamera 14', thumbnailUrl: '/api/frame.jpeg?src=nvr_14', panoramaUrl: '/api/frame.jpeg?src=nvr_14', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-15', name: 'IPCamera_15', locationName: '[D15] IPCamera 15', relayUri: 'NVR_15', path: 'NVR_15', type: 'nvr', nvrChannelId: '15', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.35, y: 0.80, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'IPCamera 15', thumbnailUrl: '/api/frame.jpeg?src=nvr_15', panoramaUrl: '/api/frame.jpeg?src=nvr_15', icons: [] } as unknown as Camera,
+  { _id: 'nvr-camera-16', name: 'IPCamera_16', locationName: '[D16] IPCamera 16', relayUri: 'NVR_16', path: 'NVR_16', type: 'nvr', nvrChannelId: '16', isOnline: true, recording: true, ip: '10.10.12.2', port: '80', vfov: 0, chipid: null, x: 0.45, y: 0.80, rotateSpeed: 0, rotateDirection: 0, basePosition: 0, uri: 'IPCamera 16', thumbnailUrl: '/api/frame.jpeg?src=nvr_16', panoramaUrl: '/api/frame.jpeg?src=nvr_16', icons: [] } as unknown as Camera,
 ];
 
 async function fetchActualNvrCameras(apiBaseUrl: string): Promise<Camera[]> {
@@ -424,7 +495,7 @@ async function fetchActualNvrCameras(apiBaseUrl: string): Promise<Camera[]> {
             thumbnailUrl: snapUrl,
             panoramaUrl: snapUrl,
             chipid: null,
-            ip: getAppConfig().nvrIp || '10.10.11.2',
+            ip: getAppConfig().nvrIp || '10.10.12.2',
             port: getAppConfig().nvrHttpPort || '80',
             vfov: 0
           } as unknown as Camera);
@@ -627,53 +698,25 @@ export async function fetchCameraRecordings(
     : calculateTimeRange(dateStr);
 
   const cleanPath = extractCameraPath(cameraPathInput);
-  let activeToken = authToken || cachedAuthToken;
-  let targetUrl = resolveApiUrl(
+  const targetUrl = resolveApiUrl(
     apiBaseUrl,
     `/1/account/recordings?cameraPath=${encodeURIComponent(cleanPath)}&startTime=${encodeURIComponent(startTime)}&endTime=${encodeURIComponent(endTime)}&includeNeighbors=true&videoToken=true`
   );
 
   console.log(`[OmniRecord API] Fetching recordings: GET ${targetUrl}`);
 
-  const getHeaders = (tok: string) => {
-    const h: Record<string, string> = { 'Accept': 'application/json' };
-    if (tok) {
-      h['Authorization'] = `Bearer ${tok}`;
-      h['x-access-token'] = tok;
-    }
-    return h;
-  };
-
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-
-    let res = await fetch(targetUrl, {
-      method: 'GET',
-      headers: getHeaders(activeToken),
-      credentials: 'same-origin',
-      referrerPolicy: 'no-referrer',
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    if (res.status === 401) {
-      console.log('[OmniRecord Auth] Recordings token expired. Attempting auto-login (/1/login)...');
-      const freshToken = await loginToCupola(apiBaseUrl, 'admin', 'qwer1234');
-      if (freshToken) {
-        activeToken = freshToken;
-        targetUrl = resolveApiUrl(
-          apiBaseUrl,
-          `/1/account/recordings?cameraPath=${encodeURIComponent(cleanPath)}&startTime=${encodeURIComponent(startTime)}&endTime=${encodeURIComponent(endTime)}&includeNeighbors=true&videoToken=true`
-        );
-        res = await fetch(targetUrl, {
-          method: 'GET',
-          headers: getHeaders(activeToken),
-          credentials: 'same-origin',
-          referrerPolicy: 'no-referrer',
-        });
-      }
-    }
+    const { res, token: activeToken } = await fetchWithAuth(
+      targetUrl,
+      {
+        method: 'GET',
+        headers: { 'Accept': 'application/json' },
+        referrerPolicy: 'no-referrer',
+      },
+      apiBaseUrl,
+      authToken,
+      4000
+    );
 
     if (res.ok) {
       const resp: RecordingsApiResponse = await res.json();
@@ -743,7 +786,8 @@ export function resolveRecordingThumbnailUrl(
     return resolveApiUrl(apiBaseUrl, rec.thumbnailPath);
   }
   if (rec._id) {
-    const activeToken = token || cachedAuthToken;
+    const activeToken =
+      token && !isTokenExpiringSoon(token, 0) ? token : cachedAuthToken || token;
     const cleanToken = activeToken ? `?token=${encodeURIComponent(activeToken)}` : '';
     const path = `/1/recording/${rec._id}/thumbnail${cleanToken}`;
     return resolveApiUrl(apiBaseUrl, path);

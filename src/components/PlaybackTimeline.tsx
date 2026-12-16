@@ -158,7 +158,7 @@ export const PlaybackTimeline: React.FC<PlaybackTimelineProps> = ({
 
       const cfg = getAppConfig();
       const creds = buildNvrRtspCredentials(cfg);
-      const nvrHost = cfg.nvrIp || '10.10.11.2';
+      const nvrHost = cfg.nvrIp || '10.10.12.2';
       const rtspPort = cfg.nvrRtspPort || '554';
 
       const rtspUrl = `rtsp://${creds}@${nvrHost}:${rtspPort}/Streaming/tracks/${rtspChan}?starttime=${startIso}&endtime=${endIso}`;

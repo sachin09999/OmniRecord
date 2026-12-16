@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import type { PlantData, Camera, StickyNote, RecordingItem } from './types/camera';
-import { fetchPlantData } from './services/apiService';
-import { getAppConfig } from './services/configService';
+import { fetchPlantData, refreshAuthToken, TOKEN_REFRESH_EVENT } from './services/apiService';
+import { getAppConfig, getTokenExpirationMs, isTokenExpiringSoon } from './services/configService';
 import { Header } from './components/Header';
 import { RecordingGrid } from './components/RecordingGrid';
 import { Panorama360Viewer } from './components/Panorama360Viewer';
@@ -98,6 +98,60 @@ export function App() {
       color: 'yellow',
     },
   ]);
+
+  useEffect(() => {
+    const handleTokenRefreshed = (e: Event) => {
+      const newToken = (e as CustomEvent<string>).detail;
+      if (newToken && newToken !== authToken) {
+        setAuthToken(newToken);
+      }
+    };
+    window.addEventListener(TOKEN_REFRESH_EVENT, handleTokenRefreshed);
+    return () => window.removeEventListener(TOKEN_REFRESH_EVENT, handleTokenRefreshed);
+  }, [authToken]);
+
+  // Proactive background token refresh before JWT expiration (and on tab wake)
+  useEffect(() => {
+    const REFRESH_BUFFER_MS = 5 * 60 * 1000;
+    const MAX_TIMEOUT_MS = 2_147_483_647;
+    let timerId: number | undefined;
+
+    const scheduleOrRefresh = () => {
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+        timerId = undefined;
+      }
+
+      if (isTokenExpiringSoon(authToken, 300)) {
+        refreshAuthToken(apiBaseUrl);
+        return;
+      }
+
+      const expMs = getTokenExpirationMs(authToken);
+      if (expMs !== null) {
+        const delay = Math.max(1000, Math.min(expMs - Date.now() - REFRESH_BUFFER_MS, MAX_TIMEOUT_MS));
+        timerId = window.setTimeout(() => {
+          refreshAuthToken(apiBaseUrl);
+        }, delay);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && isTokenExpiringSoon(authToken, 300)) {
+        refreshAuthToken(apiBaseUrl);
+      }
+    };
+
+    scheduleOrRefresh();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [apiBaseUrl, authToken]);
 
   useEffect(() => {
     let isMounted = true;

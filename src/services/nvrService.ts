@@ -4,6 +4,19 @@ import type { RecordingItem } from '../types/camera';
  * Searches for recording segments on a Hikvision NVR for a specific camera (trackID).
  * It uses the ISAPI XML ContentMgmt search endpoint.
  */
+const generateSearchId = (): string => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().toUpperCase();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'
+    .replace(/[xy]/g, (c) => {
+      const r = (Math.random() * 16) | 0;
+      const v = c === 'x' ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    })
+    .toUpperCase();
+};
+
 // Helper to format Date into local time string like YYYY-MM-DDTHH:mm:ssZ for Hikvision
 const formatHikTime = (d: Date) => {
   const yyyy = d.getFullYear();
@@ -65,7 +78,7 @@ export const fetchNvrRecordings = async (
     for (const candTrackID of uniqueCandidates) {
       const xmlPayload = `<?xml version="1.0" encoding="utf-8"?>
 <CMSearchDescription>
-  <searchID>${crypto.randomUUID().toUpperCase()}</searchID>
+  <searchID>${generateSearchId()}</searchID>
   <trackList><trackID>${candTrackID}</trackID></trackList>
   <timeSpanList>
     <timeSpan>

@@ -34,6 +34,7 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
   const [notification, setNotification] = useState<string | null>(null);
   const [isLiveMode, setIsLiveMode] = useState<boolean>(!activeRecording);
   const [isWebRTCPlaying, setIsWebRTCPlaying] = useState<boolean>(false);
+  const [streamError, setStreamError] = useState<string | null>(null);
   
   const [recordings, setRecordings] = useState<RecordingItem[]>([]);
   const [selectedRecording, setSelectedRecording] = useState<RecordingItem | null>(activeRecording);
@@ -72,12 +73,14 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
     if (!videoRef.current) return;
     const video = videoRef.current;
 
-    let pc = new RTCPeerConnection();
+    let isCancelled = false;
+    const pc = new RTCPeerConnection();
     pcRef.current = pc;
     
     const startStream = async () => {
       try {
         setIsWebRTCPlaying(false);
+        setStreamError(null);
         
         // Hikvision RTSP channels usually require '01' suffix for main stream (e.g., '4' -> '401')
         const rawChan = camera.nvrChannelId || '1';
@@ -85,7 +88,7 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
         
         const cfg = getAppConfig();
         const creds = buildNvrRtspCredentials(cfg);
-        const nvrHost = cfg.nvrIp || '10.10.11.2';
+        const nvrHost = cfg.nvrIp || '10.10.12.2';
         const rtspPort = cfg.nvrRtspPort || '554';
 
         let rtspUrl = '';
@@ -111,28 +114,33 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
 
         // 2. Register stream with go2rtc dynamically
         const streamName = `nvr_${rawChan}_${isLiveMode ? 'live' : 'playback'}`;
+        if (isCancelled) return;
         const putRes = await fetch(`/api/streams?src=${encodeURIComponent(rtspUrl)}&name=${encodeURIComponent(streamName)}`, {
           method: 'PUT'
         });
         if (!putRes.ok) {
           console.error('[NVR Viewer] Failed to register stream with go2rtc:', await putRes.text());
         }
+        if (isCancelled) return;
 
         // 3. Negotiate WebRTC connection
         pc.addTransceiver('video', { direction: 'recvonly' });
 
         pc.ontrack = (event) => {
-          if (video.srcObject !== event.streams[0]) {
-            video.srcObject = event.streams[0];
+          if (isCancelled) return;
+          const mediaStream = event.streams?.[0] ?? new MediaStream([event.track]);
+          if (video.srcObject !== mediaStream) {
+            video.srcObject = mediaStream;
             video.play().catch(e => console.warn('Autoplay prevented:', e));
           }
         };
 
         video.onplaying = () => {
-          setIsWebRTCPlaying(true);
+          if (!isCancelled) setIsWebRTCPlaying(true);
         };
 
         const offer = await pc.createOffer();
+        if (isCancelled) return;
         await pc.setLocalDescription(offer);
 
         const res = await fetch(`/api/webrtc?src=${encodeURIComponent(streamName)}`, {
@@ -140,6 +148,7 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ type: offer.type, sdp: offer.sdp || '' })
         });
+        if (isCancelled) return;
 
         if (!res.ok) {
           throw new Error(`go2rtc returned HTTP ${res.status}: ${await res.text()}`);
@@ -154,16 +163,22 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
           // ignore
         }
         
+        if (isCancelled) return;
         await pc.setRemoteDescription({ type: 'answer', sdp: sdpAnswer });
       } catch (err) {
-        console.error('[NVR Viewer] Connection failed:', err);
+        if (!isCancelled) {
+          const message = err instanceof Error ? err.message : 'WebRTC stream connection failed';
+          console.error('[NVR Viewer] Connection failed:', err);
+          setStreamError(message);
+        }
       }
     };
 
     startStream();
 
     return () => {
-      if (pc) pc.close();
+      isCancelled = true;
+      pc.close();
       video.pause();
       video.srcObject = null;
     };
@@ -232,7 +247,14 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
 
         {!isWebRTCPlaying && (
           <div className="absolute inset-0 z-40 flex items-center justify-center bg-[#0A0C0E]/40 backdrop-blur-sm pointer-events-none">
-            <ModernLoadingSpinner label="Loading Stream..." sublabel="" />
+            {streamError ? (
+              <div className="bg-[#181B20]/95 border border-red-500/40 text-red-300 rounded-xl px-5 py-3 text-xs font-semibold shadow-2xl max-w-md text-center">
+                <div>Stream connection failed</div>
+                <div className="mt-1 text-[11px] font-mono text-red-200/80 break-all">{streamError}</div>
+              </div>
+            ) : (
+              <ModernLoadingSpinner label="Loading Stream..." sublabel="" />
+            )}
           </div>
         )}
 
