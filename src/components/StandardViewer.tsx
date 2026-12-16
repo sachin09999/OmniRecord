@@ -38,9 +38,11 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
   
   const [recordings, setRecordings] = useState<RecordingItem[]>([]);
   const [selectedRecording, setSelectedRecording] = useState<RecordingItem | null>(activeRecording);
+  const [videoElement, setVideoElement] = useState<HTMLVideoElement | null>(null);
   
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const seekSeqRef = useRef<number>(0);
 
   const triggerToast = (msg: string) => {
     setNotification(msg);
@@ -76,7 +78,18 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
     let isCancelled = false;
     const pc = new RTCPeerConnection();
     pcRef.current = pc;
+    let activeDynamicStreamName: string | null = null;
     
+    const formatRtspUtc = (d: Date): string => {
+      const yyyy = d.getUTCFullYear();
+      const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const dd = String(d.getUTCDate()).padStart(2, '0');
+      const hh = String(d.getUTCHours()).padStart(2, '0');
+      const mi = String(d.getUTCMinutes()).padStart(2, '0');
+      const ss = String(d.getUTCSeconds()).padStart(2, '0');
+      return `${yyyy}${mm}${dd}T${hh}${mi}${ss}Z`;
+    };
+
     const startStream = async () => {
       try {
         setIsWebRTCPlaying(false);
@@ -96,24 +109,24 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
           // Live NVR stream
           rtspUrl = `rtsp://${creds}@${nvrHost}:${rtspPort}/Streaming/Channels/${rtspChan}`;
         } else if (selectedRecording && selectedRecording.startTime) {
-          // Historical NVR playback stream - convert startTime to local NVR clock string
-          const d = new Date(selectedRecording.startTime);
-          const yyyy = d.getFullYear();
-          const mm = String(d.getMonth() + 1).padStart(2, '0');
-          const dd = String(d.getDate()).padStart(2, '0');
-          const hh = String(d.getHours()).padStart(2, '0');
-          const mi = String(d.getMinutes()).padStart(2, '0');
-          const ss = String(d.getSeconds()).padStart(2, '0');
-
-          const startStr = `${yyyy}${mm}${dd}T${hh}${mi}${ss}Z`;
-          const endStr = `${yyyy}${mm}${dd}T235959Z`;
+          // Historical NVR playback stream - use exact UTC timestamps expected by Hikvision RTSP
+          const startDate = new Date(selectedRecording.startTime);
+          const endDate = new Date(startDate.getTime() + 6 * 3600 * 1000);
+          const startStr = formatRtspUtc(startDate);
+          const endStr = formatRtspUtc(endDate);
           rtspUrl = `rtsp://${creds}@${nvrHost}:${rtspPort}/Streaming/tracks/${rtspChan}?starttime=${startStr}&endtime=${endStr}`;
         } else {
           return;
         }
 
-        // 2. Register stream with go2rtc dynamically
-        const streamName = `nvr_${rawChan}_${isLiveMode ? 'live' : 'playback'}`;
+        // 2. Register stream with go2rtc dynamically (unique key for playback seeks avoids stale RTSP frames)
+        seekSeqRef.current += 1;
+        const streamName = isLiveMode
+          ? `nvr_${rawChan}_live`
+          : `nvr_${rawChan}_playback_${seekSeqRef.current}`;
+        if (!isLiveMode) {
+          activeDynamicStreamName = streamName;
+        }
         if (isCancelled) return;
         const putRes = await fetch(`/api/streams?src=${encodeURIComponent(rtspUrl)}&name=${encodeURIComponent(streamName)}`, {
           method: 'PUT'
@@ -181,6 +194,11 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
       pc.close();
       video.pause();
       video.srcObject = null;
+      if (activeDynamicStreamName) {
+        fetch(`/api/streams?src=${encodeURIComponent(activeDynamicStreamName)}`, {
+          method: 'DELETE'
+        }).catch(() => {});
+      }
     };
   }, [isLiveMode, selectedRecording, camera]);
 
@@ -239,7 +257,10 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
       {/* Main 2D Video Player */}
       <div className="relative flex-1 min-h-0 bg-black flex items-center justify-center">
         <video 
-          ref={videoRef}
+          ref={(el) => {
+            videoRef.current = el;
+            setVideoElement(el);
+          }}
           className="w-full h-full object-contain"
           muted 
           playsInline 
@@ -281,6 +302,9 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
         <button
           onClick={() => {
             if (isLiveMode) {
+              if (!selectedRecording && recordings.length > 0) {
+                setSelectedRecording(recordings[0]);
+              }
               setIsLiveMode(false);
             } else {
               setIsLiveMode(true);
@@ -310,7 +334,7 @@ export const StandardViewer: React.FC<StandardViewerProps> = ({
               setIsLiveMode(false);
             }}
             activeRecording={selectedRecording}
-            videoElement={videoRef.current}
+            videoElement={videoElement}
             camera={camera}
           />
         </div>

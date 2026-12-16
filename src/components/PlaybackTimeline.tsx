@@ -148,13 +148,16 @@ export const PlaybackTimeline: React.FC<PlaybackTimelineProps> = ({
       const mo = parts.length === 3 ? parseInt(parts[1], 10) - 1 : new Date().getMonth();
       const da = parts.length === 3 ? parseInt(parts[2], 10) : new Date().getDate();
 
+      const formatUtc = (dt: Date) =>
+        `${dt.getUTCFullYear()}${String(dt.getUTCMonth() + 1).padStart(2, '0')}${String(dt.getUTCDate()).padStart(2, '0')}T${String(dt.getUTCHours()).padStart(2, '0')}${String(dt.getUTCMinutes()).padStart(2, '0')}${String(dt.getUTCSeconds()).padStart(2, '0')}Z`;
+
       const dStart = new Date(yr, mo, da, 0, 0, 0, 0);
       dStart.setSeconds(startSec);
-      const startIso = `${dStart.getFullYear()}${String(dStart.getMonth() + 1).padStart(2, '0')}${String(dStart.getDate()).padStart(2, '0')}T${String(dStart.getHours()).padStart(2, '0')}${String(dStart.getMinutes()).padStart(2, '0')}${String(dStart.getSeconds()).padStart(2, '0')}Z`;
+      const startIso = formatUtc(dStart);
 
       const dEnd = new Date(yr, mo, da, 0, 0, 0, 0);
       dEnd.setSeconds(endSec);
-      const endIso = `${dEnd.getFullYear()}${String(dEnd.getMonth() + 1).padStart(2, '0')}${String(dEnd.getDate()).padStart(2, '0')}T${String(dEnd.getHours()).padStart(2, '0')}${String(dEnd.getMinutes()).padStart(2, '0')}${String(dEnd.getSeconds()).padStart(2, '0')}Z`;
+      const endIso = formatUtc(dEnd);
 
       const cfg = getAppConfig();
       const creds = buildNvrRtspCredentials(cfg);
@@ -335,7 +338,16 @@ export const PlaybackTimeline: React.FC<PlaybackTimelineProps> = ({
   };
 
   const handleSeekDelta = (delta: number) => {
-    seekToSeconds(currentSeconds + delta, true);
+    const targetSecs = Math.max(0, Math.min(86400, currentSecondsRef.current + delta));
+    if (camera?.type === 'nvr') {
+      seekToSeconds(targetSecs, false);
+      if ((window as any)._deltaSeekTimer) clearTimeout((window as any)._deltaSeekTimer);
+      (window as any)._deltaSeekTimer = setTimeout(() => {
+        seekToSeconds(targetSecs, true);
+      }, 220);
+      return;
+    }
+    seekToSeconds(targetSecs, true);
   };
 
   const formattedDisplayTime = useMemo(() => {
@@ -343,21 +355,43 @@ export const PlaybackTimeline: React.FC<PlaybackTimelineProps> = ({
   }, [currentSeconds]);
 
   const recordingBlocks = useMemo(() => {
-    return recordings.map((rec, idx) => {
-      const startSec = getSecondsFromIso(rec.startTime);
-      const endSec = rec.endTime ? getSecondsFromIso(rec.endTime) : startSec + (rec.duration || 60);
-      const leftPct = (startSec / 86400) * 100;
-      const widthPct = Math.max(0.2, ((endSec - startSec) / 86400) * 100);
-      const isActive = activeRecording && activeRecording._id === rec._id;
+    const parts = currentDate.replace(/-/g, '/').split('/');
+    const hasValidDate = parts.length === 3;
+    const dayStartMs = hasValidDate
+      ? new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 0, 0, 0, 0).getTime()
+      : null;
+    const dayEndMs = dayStartMs !== null ? dayStartMs + 86400 * 1000 : null;
 
-      return {
-        id: rec._id || idx,
-        leftPct,
-        widthPct,
-        isActive
-      };
-    });
-  }, [recordings, activeRecording, getSecondsFromIso]);
+    return recordings
+      .map((rec, idx) => {
+        let startSec = getSecondsFromIso(rec.startTime);
+        let endSec = rec.endTime ? getSecondsFromIso(rec.endTime) : startSec + (rec.duration || 60);
+
+        if (dayStartMs !== null && dayEndMs !== null && rec.startTime) {
+          const recStartMs = new Date(rec.startTime).getTime();
+          const recEndMs = rec.endTime
+            ? new Date(rec.endTime).getTime()
+            : recStartMs + (rec.duration || 60) * 1000;
+          if (isNaN(recStartMs) || recEndMs <= dayStartMs || recStartMs >= dayEndMs) {
+            return null;
+          }
+          startSec = Math.max(0, (recStartMs - dayStartMs) / 1000);
+          endSec = Math.min(86400, (recEndMs - dayStartMs) / 1000);
+        }
+
+        const leftPct = (startSec / 86400) * 100;
+        const widthPct = Math.max(0.2, ((endSec - startSec) / 86400) * 100);
+        const isActive = activeRecording && activeRecording._id === rec._id;
+
+        return {
+          id: rec._id || idx,
+          leftPct,
+          widthPct,
+          isActive
+        };
+      })
+      .filter((b): b is NonNullable<typeof b> => b !== null);
+  }, [recordings, activeRecording, getSecondsFromIso, currentDate]);
 
   const hoveredClip = useMemo(() => {
     if (hoveredSeconds === null || !recordings || recordings.length === 0) return null;

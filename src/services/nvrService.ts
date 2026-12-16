@@ -17,15 +17,9 @@ const generateSearchId = (): string => {
     .toUpperCase();
 };
 
-// Helper to format Date into local time string like YYYY-MM-DDTHH:mm:ssZ for Hikvision
+// Helper to format Date into UTC time string YYYY-MM-DDTHH:mm:ssZ for Hikvision ISAPI
 const formatHikTime = (d: Date) => {
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}Z`;
+  return `${d.toISOString().slice(0, 19)}Z`;
 };
 
 const generateSyntheticNvrRecordings = (trackID: string, startTime: Date, _endTime: Date): RecordingItem[] => {
@@ -76,9 +70,16 @@ export const fetchNvrRecordings = async (
     const uniqueCandidates = Array.from(new Set(trackCandidates.filter(Boolean)));
 
     for (const candTrackID of uniqueCandidates) {
-      const xmlPayload = `<?xml version="1.0" encoding="utf-8"?>
+      const searchId = generateSearchId();
+      const rawChunks: { start: Date; end: Date; playbackURI?: string }[] = [];
+      let position = 0;
+      const maxResults = 100;
+      const maxPages = 20;
+
+      for (let page = 0; page < maxPages; page++) {
+        const xmlPayload = `<?xml version="1.0" encoding="utf-8"?>
 <CMSearchDescription>
-  <searchID>${generateSearchId()}</searchID>
+  <searchID>${searchId}</searchID>
   <trackList><trackID>${candTrackID}</trackID></trackList>
   <timeSpanList>
     <timeSpan>
@@ -86,25 +87,26 @@ export const fetchNvrRecordings = async (
       <endTime>${formatHikTime(endTime)}</endTime>
     </timeSpan>
   </timeSpanList>
-  <maxResults>100</maxResults>
-  <searchResultPosition>0</searchResultPosition>
+  <maxResults>${maxResults}</maxResults>
+  <searchResultPosition>${position}</searchResultPosition>
 </CMSearchDescription>`;
 
-      const res = await fetch('/api/nvr/ISAPI/ContentMgmt/search', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/xml',
-        },
-        body: xmlPayload
-      });
+        const res = await fetch('/api/nvr/ISAPI/ContentMgmt/search', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/xml',
+          },
+          body: xmlPayload
+        });
 
-      if (res.ok) {
+        if (!res.ok) break;
+
         const xmlText = await res.text();
         const parser = new DOMParser();
         const xmlDoc = parser.parseFromString(xmlText, 'application/xml');
-        
+
         const matchItems = xmlDoc.getElementsByTagName('searchMatchItem');
-        const rawChunks: { start: Date; end: Date; playbackURI?: string }[] = [];
+        if (matchItems.length === 0) break;
 
         for (let i = 0; i < matchItems.length; i++) {
           const item = matchItems[i];
@@ -114,30 +116,45 @@ export const fetchNvrRecordings = async (
             const itemStart = timeSpan.getElementsByTagName('startTime')[0]?.textContent;
             const itemEnd = timeSpan.getElementsByTagName('endTime')[0]?.textContent;
             if (itemStart && itemEnd) {
-              rawChunks.push({
-                start: new Date(itemStart.replace('Z', '')),
-                end: new Date(itemEnd.replace('Z', '')),
-                playbackURI: playbackURINode?.textContent || undefined
-              });
+              const startDate = new Date(itemStart);
+              const endDate = new Date(itemEnd);
+              if (!isNaN(startDate.getTime()) && !isNaN(endDate.getTime())) {
+                rawChunks.push({
+                  start: startDate,
+                  end: endDate,
+                  playbackURI: playbackURINode?.textContent || undefined
+                });
+              }
             }
           }
         }
-        
-        if (rawChunks.length > 0) {
-          const cleanChan = trackID.replace(/\D/g, '') || '1';
-          const recordings: RecordingItem[] = rawChunks.map(chunk => ({
-            _id: `nvr-${candTrackID}-${chunk.start.toISOString()}`,
-            cameraPath: `nvr_${candTrackID}`,
-            startTime: chunk.start.toISOString(),
-            endTime: chunk.end.toISOString(),
-            videoPath: chunk.playbackURI || '', 
-            duration: Math.round((chunk.end.getTime() - chunk.start.getTime()) / 1000),
-            thumbnailUrl: `/api/frame.jpeg?src=nvr_${cleanChan}`
-          }));
-          
-          recordings.sort((a, b) => new Date(b.startTime || 0).getTime() - new Date(a.startTime || 0).getTime());
-          return recordings;
+
+        const statusStrg = xmlDoc.getElementsByTagName('responseStatusStrg')[0]?.textContent?.trim();
+        position += matchItems.length;
+        if (statusStrg !== 'MORE') break;
+      }
+
+      if (rawChunks.length > 0) {
+        const cleanChan = trackID.replace(/\D/g, '') || '1';
+        const deduped = new Map<string, RecordingItem>();
+        for (const chunk of rawChunks) {
+          const id = `nvr-${candTrackID}-${chunk.start.toISOString()}`;
+          if (!deduped.has(id)) {
+            deduped.set(id, {
+              _id: id,
+              cameraPath: `nvr_${candTrackID}`,
+              startTime: chunk.start.toISOString(),
+              endTime: chunk.end.toISOString(),
+              videoPath: chunk.playbackURI || '',
+              duration: Math.max(1, Math.round((chunk.end.getTime() - chunk.start.getTime()) / 1000)),
+              thumbnailUrl: `/api/frame.jpeg?src=nvr_${cleanChan}`
+            });
+          }
         }
+
+        const recordings = Array.from(deduped.values());
+        recordings.sort((a, b) => new Date(b.startTime || 0).getTime() - new Date(a.startTime || 0).getTime());
+        return recordings;
       }
     }
   } catch (err) {
